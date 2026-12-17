@@ -352,3 +352,18 @@ def test_dataset_ingest_cli(loaded_registry: Path) -> None:
     )
     assert result.exit_code == 1
     assert "already exists" in result.stderr
+
+
+def test_resume_at_tied_parquet_boundary(loaded_registry: Path) -> None:
+    from machinarch.learning.pipeline import Data
+    from machinarch.learning.protocol import frozen_protocol
+
+    limits = LIMITS.model_copy(update={"max_batch_rows": 3})
+    ingest(loaded_registry, limits, ImportOptions())
+    data = Data.open("metropt3", frozen_protocol(), limits, loaded_registry)
+    rows = list(data.partition("train"))
+    assert rows[2].clock == rows[3].clock
+    for i, row in enumerate(rows):
+        assert list(data.metropt_partition("train", (row.clock, row.source_row))) == rows[i + 1 :]
+    with pytest.raises(DatasetError, match="missing replay boundary"):
+        list(data.metropt_partition("train", (rows[2].clock, 999)))

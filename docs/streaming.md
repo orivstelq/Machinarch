@@ -40,11 +40,21 @@ Authenticated `GET /api/v1/info` provides API version, registered channel units 
 - `start` and `resume` run a paused session. `pause` stops delivery at a row boundary. `step` emits one row while paused. `stop` finalizes the observed prefix and closes its iterator.
 - Actions may set `speed` to `1x`, `10x`, `100x`, or `unpaced`. `gap_policy="compress"` caps the scheduled delay of a telemetry gap at one nominal scheduling second before speed scaling. Telemetry retains the original delta and gap flag.
 - `seek` accepts either `position`, the number of preceding partition observations, or `clock_s`, the source clock coordinate of the desired next observation. Time selection stops at the first record at or after that coordinate. A synthetic fault scenario retains its explicitly injected acquisition order.
-- A seek reconstructs a new prefix from the partition boundary, including embargo, detector feature and window history, flatline and regime state, recent drift bins and alarm state. It replaces the session state only on success. The next observation remains undelivered. A failed or cancelled seek keeps the previous position and exposes the failure. A running session pauses for seek. `restart` reconstructs the empty prefix and pauses.
+- A seek reconstructs the same prefix as replay from the partition boundary, including embargo, detector feature and window history, flatline and regime state, recent drift bins and alarm state. It replaces the session state only on success. The next observation remains undelivered. A failed or cancelled seek keeps the previous position and exposes the failure. A running session pauses for seek. `restart` reconstructs the empty prefix and pauses.
 - Each successful seek starts a new generation. Frame sequence and SSE IDs stay monotonic across generations. Incident IDs are scoped to a generation. Sessions live in memory. Recovery after process exit requires a new session and prefix reconstruction.
 - Telemetry clocks drive all model and alarm logic. The monotonic host clock schedules playback and measures latency. MetroPT-3 retains the reported civil timestamp and `source_local` clock basis. Synthetic process and fault fixtures carry their own UTC coordinates.
 
 M4 reuses accepted partition settings, including the train-fitted cadence and validation cutoff. It precomputes only the next bounded canonical scoring block. Rows reach the incident machine and clients in order. An inference exception or non-finite result yields an explicit unavailable score while replay can continue. An input or integrity failure terminates delivery in an explicit degraded state.
+
+### Seek checkpoints
+
+Each session starts with an empty in-memory cache. The verified dataset and run, detector, device, scoring limits, drift reference, partition and fault scenario stay fixed for its lifetime. Speed changes affect only delivery. Restart returns to the empty prefix and keeps compatible checkpoints. Closing the session releases them.
+
+Playback and seek reconstruction save state after the last delivered or reconstructed row of each scoring block. Up to 32 block boundaries and two additional mid-block seek destinations are retained. Each group evicts its oldest insertion first. A seek stages changes in a separate bounded copy, sharing existing snapshots until it succeeds. Failure or cancellation discards staged changes. Inference failures and non-finite scores prevent caching the affected prefix.
+
+A position seek starts at the greatest retained position at or before the target. For clock seeks every consumed clock must be strictly below the target, including clocks before an acquisition regression. A miss starts at the partition boundary. Skipped rows update detector, drift and incident state without publishing events. Export still reads the original prefix independently.
+
+The incident machine, counters, recent drift bins and retained incidents describe the consumed position. The causal feature ring, warm-up, flatline streaks, valve state and reader key describe the end of the scored block. A mid-block snapshot also retains the undelivered suffix of that one block so that inference groups and threshold decisions stay unchanged. Snapshots exclude consumed telemetry, fitted models and open readers. MetroPT-3 resumes by locating the saved clock and source row in the verified parts. Seeded synthetic readers regenerate inputs in acquisition order up to the offset without rescoring them.
 
 ## SSE v1
 

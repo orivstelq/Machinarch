@@ -1,16 +1,18 @@
 """Shared scoring, causal replay and deterministic prefix reconstruction."""
 
+from collections import deque
 from collections.abc import Generator
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from itertools import batched
+from itertools import batched, islice
 from math import isfinite
 from typing import Literal, cast
 
 import numpy as np
 
 from machinarch.learning.detectors import DetectorId
-from machinarch.learning.features import ANALOG, FEATURES, Feature, Observation
+from machinarch.learning.features import ANALOG, FEATURES, Feature, FeatureEngine, Observation
 from machinarch.learning.pipeline import PartitionStream, _score_batch, score_batch_rows
 from machinarch.neural.model import NeuralModel
 from machinarch.streaming.alarms import Alarm, AlarmState, IncidentMachine
@@ -89,17 +91,29 @@ class Frame:
 
 
 def feature_pairs(
-    loaded: Loaded,
-    phase: PartitionName,
+    stream: PartitionStream,
     scenario: Scenario | None,
+    offset: int,
+    after: tuple[int, int] | None,
 ) -> Generator[tuple[Observation, Feature]]:
-    temporal = isinstance(loaded.model, NeuralModel)
-    stream = PartitionStream(loaded.data, phase, loaded.cadence, temporal=temporal)
-    if scenario is None:
-        yield from stream.pairs()
-    else:
-        for observation in fault_observations(scenario):
+    if scenario is not None:
+        # Offset counts acquisition records, including duplicates, never clock ticks.
+        for observation in islice(fault_observations(scenario), offset, None):
             yield observation, stream.engine.update(observation)
+    elif after is None:
+        yield from stream.pairs()
+    elif stream.data.dataset == "synthetic":
+        yield from stream.pairs(islice(stream.data.partition(stream.phase), offset, None))
+    else:
+        yield from stream.pairs(stream.data.metropt_partition(stream.phase, after))
+
+
+def _block_size(loaded: Loaded, batch_rows: int | None) -> int:
+    canonical = score_batch_rows(loaded.data.limits)
+    bound = canonical if batch_rows is None else batch_rows
+    if not 1 <= bound <= canonical:
+        raise DatasetError("inference row batch exceeds frozen resource limits")
+    return bound
 
 
 def score_rows(
@@ -110,13 +124,24 @@ def score_rows(
     batch_rows: int | None = None,
     attribution: bool = True,
 ) -> Generator[Scored]:
+    stream = PartitionStream(
+        loaded.data, phase, loaded.cadence, temporal=isinstance(loaded.model, NeuralModel)
+    )
+    yield from _score_rows(loaded, stream, scenario, _block_size(loaded, batch_rows), attribution)
+
+
+def _score_rows(
+    loaded: Loaded,
+    stream: PartitionStream,
+    scenario: Scenario | None,
+    bound: int,
+    attribution: bool,
+    offset: int = 0,
+    after: tuple[int, int] | None = None,
+) -> Generator[Scored]:
     model = loaded.model
     model.reset()
-    canonical = score_batch_rows(loaded.data.limits)
-    bound = canonical if batch_rows is None else batch_rows
-    if not 1 <= bound <= canonical:
-        raise DatasetError("inference row batch exceeds frozen resource limits")
-    pairs = feature_pairs(loaded, phase, scenario)
+    pairs = feature_pairs(stream, scenario, offset, after)
     try:
         for group in batched(pairs, bound):
             features = tuple(feature for _, feature in group)
@@ -162,6 +187,20 @@ def attribution_names(kind: DetectorId) -> tuple[str, ...]:
     return ANALOG if kind in (DetectorId.TCN, DetectorId.EWMA) else FEATURES
 
 
+@dataclass(frozen=True, slots=True)
+class CursorState:
+    position: int
+    clock: int
+    max_clock: int
+    scored: int
+    unscorable: int
+    alarm: IncidentMachine
+    # Feature state and the reader key belong to the END of the scored block.
+    engine: FeatureEngine
+    after: tuple[int, int]
+    pending: tuple[Scored, ...]
+
+
 class Cursor:
     def __init__(
         self,
@@ -171,24 +210,71 @@ class Cursor:
         batch_rows: int | None = None,
         *,
         attribution: bool = True,
+        state: CursorState | None = None,
     ) -> None:
         if scenario is not None and loaded.data.dataset != "synthetic":
             raise DatasetError("fault injection is restricted to separate synthetic replay")
-        self.iterator = score_rows(
-            loaded, phase, scenario=scenario, batch_rows=batch_rows, attribution=attribution
+        self.stream = PartitionStream(
+            loaded.data, phase, loaded.cadence, temporal=isinstance(loaded.model, NeuralModel)
         )
+        self.bound = _block_size(loaded, batch_rows)
+        self.pending: deque[Scored] = deque()
         self.alarm = IncidentMachine(loaded.threshold, loaded.policy, loaded.gap_seconds)
-        self.position = 0
+        self.position = self.scored = self.unscorable = self.failures = 0
         self.clock: int | None = None
-        self.next_row: Scored | None = None
-        self.scored = self.unscorable = self.failures = 0
+        self.max_clock: int | None = None
+        self.after: tuple[int, int] | None = None
         self.exhausted = False
         self.finished: tuple[Alarm, ...] = ()
+        if state is not None:
+            self.position, self.clock, self.max_clock = state.position, state.clock, state.max_clock
+            self.scored, self.unscorable = state.scored, state.unscorable
+            self.alarm = deepcopy(state.alarm)
+            self.stream.engine = deepcopy(state.engine)
+            self.after = state.after
+            self.pending.extend(state.pending)
+        self.iterator = _score_rows(
+            loaded,
+            self.stream,
+            scenario,
+            self.bound,
+            attribution,
+            self.position + len(self.pending),
+            self.after,
+        )
+
+    def checkpoint(self) -> CursorState:
+        assert self.clock is not None and self.max_clock is not None and self.after is not None
+        # Scored records are frozen. Make their only mutable members read-only before sharing.
+        for row in self.pending:
+            feature = row.feature
+            for vector in (feature.values, feature.ewma_residual, feature.window):
+                if vector is not None:
+                    vector.flags.writeable = False
+        return CursorState(
+            self.position,
+            self.clock,
+            self.max_clock,
+            self.scored,
+            self.unscorable,
+            deepcopy(self.alarm),
+            deepcopy(self.stream.engine),
+            self.after,
+            tuple(self.pending),
+        )
+
+    @property
+    def next_row(self) -> Scored | None:
+        return self.pending[0] if self.pending else None
 
     def peek(self) -> Scored | None:
-        if self.next_row is None and not self.exhausted:
-            self.next_row = next(self.iterator, None)
-            self.exhausted = self.next_row is None
+        if not self.pending and not self.exhausted:
+            self.pending.extend(islice(self.iterator, self.bound))
+            if self.pending:
+                last = self.pending[-1].observation
+                self.after = last.clock, last.source_row
+            else:
+                self.exhausted = True
         return self.next_row
 
     def advance(self) -> Frame | None:
@@ -199,10 +285,12 @@ class Cursor:
         if self.position >= MAX_REPLAY_ROWS:
             raise DatasetError("replay row budget exhausted")
         self.position += 1
-        self.next_row = None
+        self.pending.popleft()
         clock = row.observation.clock
         delta = None if self.clock is None else clock - self.clock
         self.clock = clock
+        if self.max_clock is None or clock > self.max_clock:
+            self.max_clock = clock
         self.scored += row.score is not None
         self.unscorable += row.score is None
         self.failures += row.reason in ("inference_failed", "non_finite_score")
@@ -218,6 +306,7 @@ class Cursor:
 
     def close(self) -> None:
         self.iterator.close()
+        self.pending.clear()
 
 
 def scored_columns(row: Scored) -> tuple[object, ...]:

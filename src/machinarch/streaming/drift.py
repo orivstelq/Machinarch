@@ -183,6 +183,12 @@ class Drift:
         self.recent: dict[tuple[Regime, str], deque[int]] = {}
         self.counts: dict[tuple[Regime, str], Counter[int]] = {}
 
+    def clone(self) -> "Drift":
+        result = Drift(self.reference)
+        result.recent = {key: window.copy() for key, window in self.recent.items()}
+        result.counts = {key: counts.copy() for key, counts in self.counts.items()}
+        return result
+
     def update(self, row: Scored) -> None:
         if self.reference is None:
             return

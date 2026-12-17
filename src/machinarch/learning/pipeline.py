@@ -84,18 +84,34 @@ class Data:
         if self.dataset == "synthetic":
             yield from observations(self.protocol, phase)
             return
+        yield from self.metropt_partition(phase)
+
+    def metropt_partition(
+        self, phase: Partition, after: tuple[int, int] | None = None
+    ) -> Iterator[Observation]:
+        """Resume in verified (clock, source row) order, including ties across parts."""
         assert self.manifest is not None and self.directory is not None
         first, last = self.protocol.metropt3.bounds(phase)
+        lower = first if after is None else after[0]
         parts = [
             part
             for part in self.manifest.parts
-            if part.first_clock_s < last and part.last_clock_s >= first
+            if part.first_clock_s < last and part.last_clock_s >= lower
         ]
         for batch in iter_replay(self.directory, parts, self.limits):
             for row in batch:
                 clock = cast(int, row[3])
+                if after is not None:
+                    key = clock, cast(int, row[0])
+                    if key == after:
+                        after = None
+                    elif key > after:
+                        raise DatasetError("missing replay boundary")
+                    continue
                 if first <= clock < last:
                     yield Observation.from_replay(row)
+        if after is not None:
+            raise DatasetError("missing replay boundary")
 
 
 class PartitionRecord(Manifest):
@@ -144,8 +160,12 @@ class PartitionStream:
         for _, feature in self.pairs():
             yield feature
 
-    def pairs(self) -> Iterator[tuple[Observation, Feature]]:
-        for obs in self.data.partition(self.phase):
+    def pairs(
+        self, source: Iterable[Observation] | None = None
+    ) -> Iterator[tuple[Observation, Feature]]:
+        if source is None:
+            source = self.data.partition(self.phase)
+        for obs in source:
             self.rows += 1
             if self.rows > MAX_ROWS:
                 raise DatasetError("partition exceeds row budget")
