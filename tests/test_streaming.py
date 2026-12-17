@@ -523,7 +523,9 @@ def test_real_loopback_http_and_sse(
     loaded: Loaded,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import json
     import socket
+    from dataclasses import replace
     from threading import Thread
     from time import monotonic, sleep
 
@@ -532,6 +534,8 @@ def test_real_loopback_http_and_sse(
 
     from machinarch.streaming.api import create_app
 
+    limits = loaded.data.limits.model_copy(update={"max_batch_rows": 1})
+    loaded = replace(loaded, data=replace(loaded.data, limits=limits))
     monkeypatch.setattr(Registry, "load", lambda *_: loaded)
     monkeypatch.setattr("machinarch.streaming.controller.reference", lambda *_: None)
     with socket.socket() as listener:
@@ -582,6 +586,24 @@ def test_real_loopback_http_and_sse(
                 assert view["position"] == 1
                 assert view["frame"]["score"] is None
                 assert view["frame"]["score_unavailable_reason"] == "embargo"
+                # Resume SSE after a seek that can reuse a block from normal playback.
+                after = view["event_cursor"]
+                seek = client.post(prefix + "/control", json={"action": "seek", "position": 130})
+                assert seek.json()["generation"] == 2
+                assert client.post(prefix + "/control", json={"action": "step"}).is_success
+                with client.stream(
+                    "GET", prefix + "/events", headers={"Last-Event-ID": str(after)}
+                ) as sse:
+                    lines = sse.iter_lines()
+                    for delta, kind in enumerate(
+                        ("session_status", "session_status", "telemetry"), 1
+                    ):
+                        assert next(lines) == f"id: {after + delta}"
+                        assert next(lines) == f"event: {kind}"
+                        payload = json.loads(next(lines).removeprefix("data: "))["data"]
+                        assert next(lines) == ""
+                    assert payload["generation"] == 2 and payload["position"] == 131
+                    assert payload["sequence"] == 2
                 assert client.delete(prefix).status_code == 200
                 assert client.get(prefix).status_code == 404
         finally:
@@ -758,3 +780,216 @@ def test_cli_shutdown_removes_credential(tmp_path: Path) -> None:
                 process.wait(timeout=3)
     assert not file.exists()
     assert token not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", [DetectorId.PCA, DetectorId.TCN])
+def test_seek_matches_partition_replay(
+    model_states: dict[DetectorId, Loaded], kind: DetectorId, tmp_path: Path
+) -> None:
+    from threading import Event
+
+    from machinarch.streaming.controller import Session
+
+    loaded = model_states[kind]
+
+    async def run() -> None:
+        with ThreadPoolExecutor(1) as worker:
+            s = Session(
+                loaded, OpenSession("synthetic"), reference(loaded, tmp_path), worker, Event()
+            )
+            try:
+                assert not s.checkpoints.blocks and not s.checkpoints.buffered
+                await s.advance(128)
+                assert list(s.checkpoints.blocks) == [128]
+                for target in (128, 190, 190, 127, 129, 256, 255, 1300, 1280):
+                    before = s.journal.head
+                    s.rate = -float("inf")
+                    await s.seek(target)
+                    assert s.journal.head == before + 2
+                    assert all(
+                        b"event: session_status" in event.message
+                        for event in s.journal.events
+                        if event.id > before
+                    )
+                    actual = s.playback
+                    expected = s.fresh()
+                    for _ in range(target):
+                        assert expected.advance() is not None
+                    # Cross a block and a valve transition after restoring the next observation.
+                    for _ in range(160):
+                        assert vars(actual.cursor.alarm) == vars(expected.cursor.alarm)
+                        assert actual.incidents == expected.incidents
+                        assert actual.finalized_count == expected.finalized_count
+                        left, right = actual.advance(), expected.advance()
+                        assert left is not None and right is not None
+                        assert s.payload(left) == s.payload(right)
+                        assert left.incidents == right.incidents
+                    assert actual.drift.recent == expected.drift.recent
+                    assert actual.drift.counts == expected.drift.counts
+                    assert actual.cursor.scored == expected.cursor.scored
+                    assert actual.cursor.unscorable == expected.cursor.unscorable
+                    expected.cursor.close()
+            finally:
+                await s.close()
+
+    with execution("cpu", 1):
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", [Fault.REORDER, Fault.DUPLICATE, Fault.DROPOUT, Fault.STUCK])
+def test_seek_clock_uses_first_acquisition_match(loaded: Loaded, fault: Fault) -> None:
+    from threading import Event
+
+    from machinarch.streaming.controller import Session
+
+    scenario = Scenario(
+        fault=fault,
+        seed=12,
+        steps=320,
+        start=126,
+        length=8,
+        channel="tp3" if fault == Fault.STUCK else None,
+        amplitude=2.0,
+    )
+    items = list(fault_observations(scenario))
+    clock = items[125].clock + 40
+    target = next(i for i, row in enumerate(items) if row.clock >= clock)
+
+    async def run() -> None:
+        with ThreadPoolExecutor(1) as worker:
+            s = Session(loaded, OpenSession("synthetic", scenario=scenario), None, worker, Event())
+            try:
+                await s.seek(133)
+                s.rate = -float("inf")
+                await s.seek(0, clock=clock)
+                assert s.playback.cursor.position == target
+                reference = s.fresh()
+                for _ in range(target):
+                    reference.advance()
+                for row in items[target:270]:
+                    a, b = s.playback.advance(), reference.advance()
+                    assert a and b and a.scored.observation == row
+                    assert s.payload(a) == s.payload(b) and a.incidents == b.incidents
+                reference.cursor.close()
+            finally:
+                await s.close()
+
+    asyncio.run(run())
+
+
+def test_checkpoint_eviction_and_rollback(loaded: Loaded, monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    from machinarch.streaming.controller import Session
+
+    monkeypatch.setattr("machinarch.streaming.controller.BLOCK_CHECKPOINTS", 2)
+
+    async def run() -> None:
+        with ThreadPoolExecutor(1) as worker:
+            s = Session(loaded, OpenSession("synthetic"), None, worker, Event())
+            try:
+                for pos in (385, 386, 387):
+                    s.rate = -float("inf")
+                    await s.seek(pos)
+                cache = s.checkpoints
+                assert list(cache.blocks) == [256, 384]
+                assert list(cache.buffered) == [386, 387]
+                assert cache.nearest(255, None) is None
+                assert cache.nearest(385, None) is cache.blocks[384]
+                assert cache.nearest(386, None) is cache.buffered[386]
+                before = s.playback
+                s.rate = -float("inf")
+                with pytest.raises(ServiceError, match="out_of_bounds"):
+                    await s.seek(4801)
+                assert s.playback is before and s.checkpoints is cache
+                assert list(cache.blocks) == [256, 384]
+
+                entered, release = Event(), Event()
+                original = Data.partition
+
+                def blocked(data: Data, phase: str) -> None:
+                    entered.set()
+                    assert release.wait(5)
+                    raise DatasetError("reader failed")
+
+                monkeypatch.setattr(Data, "partition", blocked)
+                s.rate = -float("inf")
+                task = asyncio.create_task(s.seek(700))
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert s.problem == "seek_cancelled"
+                s.rate = -float("inf")
+                with pytest.raises(ServiceError, match="seek_failed"):
+                    await s.seek(700)
+                assert s.playback is before and s.checkpoints is cache
+                assert s.generation == 4 and s.status == "paused"
+                monkeypatch.setattr(Data, "partition", original)
+                await s.control("step")
+                assert s.last_frame and s.last_frame["position"] == 388
+                s.rate = -float("inf")
+                await s.seek(127)
+                assert s.playback.cursor.position == 127
+            finally:
+                await s.close()
+
+    asyncio.run(run())
+
+
+def test_restore_closing_merge_and_cooldown(
+    loaded: Loaded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from threading import Event
+
+    from machinarch.learning.detectors import Numeric
+    from machinarch.learning.features import Feature
+    from machinarch.streaming.controller import Session
+
+    # Two highs confirm. A new confirmation after 30s merges, after 50s is suppressed.
+    fixture = replace(loaded, threshold=0.5, policy=policy(persistence=2, minimum_seconds=10))
+    calls = 0
+    highs = {123, 124, 125, 126, 128, 129, 133, 134, 137, 138}
+
+    def scripted(batch: tuple[Feature, ...], *args: object) -> dict[DetectorId, Numeric]:
+        nonlocal calls
+        calls += 1
+        return {
+            fixture.model.kind: np.array(
+                [
+                    float(row.source_row % 4800 in highs) if row.reason is None else np.nan
+                    for row in batch
+                ]
+            )
+        }
+
+    monkeypatch.setattr("machinarch.streaming.engine._score_batch", scripted)
+
+    async def run() -> None:
+        with ThreadPoolExecutor(1) as worker:
+            s = Session(fixture, OpenSession("synthetic"), None, worker, Event())
+            try:
+                for pos in (127, 127, 133, 133):
+                    s.rate = -float("inf")
+                    await s.seek(pos)
+                    alarm = s.playback.cursor.alarm
+                    if pos == 127:
+                        assert alarm.pending and alarm.pending.state == "closing"
+                    else:
+                        assert alarm.previous_end and alarm.high == 1
+                        assert s.playback.finalized_count == 1
+                    if pos == 127 and s.generation == 2:
+                        continue
+                    for _ in range(138 - pos):
+                        await s.control("step")
+                    assert alarm.count == 2
+                    assert s.playback.finalized_count == 1
+                    assert s.playback.incidents[1].last_row % 4800 == 129
+                    assert s.playback.incidents[2].first_row % 4800 == 138
+                assert calls == 3
+            finally:
+                await s.close()
+
+    asyncio.run(run())

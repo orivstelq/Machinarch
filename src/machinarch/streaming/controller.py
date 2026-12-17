@@ -22,6 +22,7 @@ from machinarch.streaming.engine import (
     MAX_REPLAY_ROWS,
     MAX_REPLAY_SECONDS,
     Cursor,
+    CursorState,
     Frame,
     GapPolicy,
     PlaybackSpeed,
@@ -35,6 +36,8 @@ from machinarch.telemetry.synthetic import Scenario
 
 RETAINED_EVENTS = 256
 HISTORY = 128
+BLOCK_CHECKPOINTS = 32
+BUFFERED_CHECKPOINTS = 2
 MAX_EVENT_BYTES = 16 * 1024
 MAX_CLIENTS = 4
 HEARTBEAT_SECONDS = 10
@@ -154,6 +157,66 @@ class Playback:
         return frame
 
 
+@dataclass(frozen=True, slots=True)
+class Checkpoint:
+    cursor: CursorState
+    drift: Drift
+    incidents: OrderedDict[int, Alarm]
+    finalized_count: int
+
+
+class Checkpoints:
+    """Session-local FIFO. Stage writes on a private copy until seek commits."""
+
+    def __init__(self) -> None:
+        self.blocks: OrderedDict[int, Checkpoint] = OrderedDict()
+        self.buffered: OrderedDict[int, Checkpoint] = OrderedDict()
+
+    def fork(self) -> "Checkpoints":
+        staged = Checkpoints()
+        staged.blocks = self.blocks.copy()
+        staged.buffered = self.buffered.copy()
+        return staged
+
+    def nearest(self, target: int, clock: int | None) -> Checkpoint | None:
+        # The first clock match may precede a duplicate or a regression.
+        return max(
+            (
+                point
+                for cache in (self.blocks, self.buffered)
+                for pos, point in cache.items()
+                if (pos <= target if clock is None else point.cursor.max_clock < clock)
+            ),
+            key=lambda point: point.cursor.position,
+            default=None,
+        )
+
+    def capture(self, playback: Playback, *, destination: bool = False) -> None:
+        cursor = playback.cursor
+        if not cursor.position or cursor.failures:
+            return
+        if cursor.pending:
+            if not destination:
+                return
+            cache, limit = self.buffered, BUFFERED_CHECKPOINTS
+        else:
+            cache, limit = self.blocks, BLOCK_CHECKPOINTS
+        pos = cursor.position
+        if pos in self.blocks or pos in self.buffered:
+            return
+        if any(row.reason in ("inference_failed", "non_finite_score") for row in cursor.pending):
+            return
+        point = Checkpoint(
+            cursor.checkpoint(),
+            playback.drift.clone(),
+            playback.incidents.copy(),
+            playback.finalized_count,
+        )
+        if len(cache) >= limit:
+            cache.popitem(last=False)
+        cache[pos] = point
+
+
 @dataclass(frozen=True)
 class OpenSession:
     dataset: DatasetKind
@@ -179,6 +242,8 @@ class Session:
         self.loaded, self.spec, self.profile, self.work = loaded, spec, profile, work
         self.status: Status = "paused"
         self.speed = spec.speed
+        # Loaded, spec and the drift reference are fixed for this session.
+        self.checkpoints = Checkpoints()
         self.playback = self.fresh()
         self.journal = Journal(self.id)
         self.lock = asyncio.Lock()
@@ -198,11 +263,17 @@ class Session:
         self.last_frame: dict[str, object] | None = None
         self.terminal = False
 
-    def fresh(self) -> Playback:
+    def fresh(self, point: Checkpoint | None = None) -> Playback:
         return Playback(
-            Cursor(self.loaded, self.spec.partition, self.spec.scenario),
-            Drift(self.profile),
-            OrderedDict(),
+            Cursor(
+                self.loaded,
+                self.spec.partition,
+                self.spec.scenario,
+                state=point.cursor if point else None,
+            ),
+            point.drift.clone() if point else Drift(self.profile),
+            point.incidents.copy() if point else OrderedDict(),
+            point.finalized_count if point else 0,
         )
 
     async def call[T](self, work: Callable[[], T]) -> T:
@@ -378,6 +449,7 @@ class Session:
                 frames.append(frame)
                 if frame is None:
                     break
+                self.checkpoints.capture(self.playback)
             return frames
 
         started = perf_counter()
@@ -515,68 +587,86 @@ class Session:
             self.status = "seeking"
             self.update_status()
 
+        staged = self.checkpoints.fork()
+        interrupted = Event()
+
+        def check() -> None:
+            if (
+                interrupted.is_set()
+                or self.cancelled.is_set()
+                or perf_counter() - started > SEEK_DEADLINE
+            ):
+                raise ServiceError("seek_cancelled_or_expired")
+
         def reconstruct() -> Playback:
-            replacement = self.fresh()
+            check()
+            replacement = self.fresh(staged.nearest(target, clock))
+            cursor = replacement.cursor
             try:
-                for index in range(target if clock is None else MAX_REPLAY_ROWS):
-                    if index % WORK_ROWS == 0 and (
-                        self.cancelled.is_set() or perf_counter() - started > SEEK_DEADLINE
-                    ):
-                        raise ServiceError("seek_cancelled_or_expired")
+                while clock is not None or cursor.position < target:
+                    if cursor.position % WORK_ROWS == 0:
+                        check()
                     if clock is not None:
-                        upcoming = replacement.cursor.peek()
+                        upcoming = cursor.peek()
                         if upcoming is not None and upcoming.observation.clock >= clock:
-                            return replacement
+                            break
                     if replacement.advance() is None:
                         raise ServiceError("seek_out_of_bounds", 422)
-                if clock is not None:
-                    raise ServiceError("seek_out_of_bounds", 422)
+                    staged.capture(replacement)
+                staged.capture(replacement, destination=True)
+                check()
                 return replacement
             except BaseException:
-                replacement.cursor.close()
+                cursor.close()
                 raise
+
+        def retire(cursor: Cursor) -> None:
+            try:
+                cursor.close()
+            except Exception:
+                LOG.warning("reader_close_failed session=%s", self.id)
 
         future = asyncio.ensure_future(self.call(reconstruct))
         try:
             replacement = await asyncio.shield(future)
-        except asyncio.CancelledError:
+            async with self.lock:
+                if self.terminal:
+                    raise ServiceError("session_closed", 404)
+                check()
+                # No suspension between retiring the old reader and committing the new state.
+                # Queue cleanup before any subsequent reads on the single replay worker.
+                self.work.submit(retire, self.playback.cursor)
+                self.playback, self.checkpoints = replacement, staged
+                self.generation += 1
+                self.frame_digest = hashlib.sha256()
+                self.last_frame = None
+                self.quality.clear()
+                self.problem = None
+                self.last_seek_seconds = perf_counter() - started
+                self.status = "paused"
+                if speed is not None:
+                    self.speed = speed
+                self.update_status()
+        except (asyncio.CancelledError, Exception) as error:
+            interrupted.set()
             try:
                 discarded = await future
-                await self.call(discarded.cursor.close)
-            except (DatasetError, OSError, RuntimeError, ValueError):
+                await self.call(lambda: retire(discarded.cursor))
+            except Exception:
                 pass
             async with self.lock:
                 if not self.terminal:
-                    self.problem = "seek_cancelled"
+                    if isinstance(error, asyncio.CancelledError):
+                        self.problem = "seek_cancelled"
+                    else:
+                        self.problem = (
+                            error.code if isinstance(error, ServiceError) else "seek_failed"
+                        )
                     self.status = "paused" if prior == "running" else prior
                     self.update_status()
-            raise
-        except (DatasetError, OSError, RuntimeError, ValueError) as error:
-            async with self.lock:
-                if not self.terminal:
-                    self.problem = error.code if isinstance(error, ServiceError) else "seek_failed"
-                    self.status = "paused" if prior == "running" else prior
-                    self.update_status()
-            if isinstance(error, ServiceError):
+            if isinstance(error, (asyncio.CancelledError, ServiceError)):
                 raise
             raise ServiceError("seek_failed") from None
-
-        async with self.lock:
-            if self.terminal:
-                await self.call(replacement.cursor.close)
-                raise ServiceError("session_closed", 404)
-            await self.call(self.playback.cursor.close)
-            self.playback = replacement
-            self.generation += 1
-            self.frame_digest = hashlib.sha256()
-            self.last_frame = None
-            self.quality.clear()
-            self.problem = None
-            self.last_seek_seconds = perf_counter() - started
-            self.status = "paused"
-            if speed is not None:
-                self.speed = speed
-            self.update_status()
 
     async def close(self) -> None:
         self.cancelled.set()
